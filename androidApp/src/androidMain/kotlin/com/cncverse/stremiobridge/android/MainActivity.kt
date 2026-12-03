@@ -12,6 +12,7 @@ import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -30,6 +31,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
 open class MainActivity : com.lagradost.cloudstream3.MainActivity() {
@@ -155,6 +157,17 @@ open class MainActivity : com.lagradost.cloudstream3.MainActivity() {
                 windowWidthClass    = windowSizeClass.widthSizeClass,
             )
             pluginSettings?.let { (id, name) ->
+                // Discover the keys a plugin already stored in its own prefs file.
+                // This used to run while every plugin was loading (reading the whole
+                // shared_prefs directory once per plugin); now it happens on demand.
+                LaunchedEffect(id) {
+                    withContext(Dispatchers.IO) {
+                        com.cncverse.stremiobridge.plugin.PluginSettingsPrefs.scanExistingForAll(
+                            applicationContext,
+                            RepoState.installedPlugins.value.map { it.internalName },
+                        )
+                    }
+                }
                 PluginSettingsDialog(
                     pluginInternalName = id,
                     pluginDisplayName = name,

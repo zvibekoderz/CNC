@@ -4,6 +4,7 @@ import com.cncverse.stremiobridge.plugin.GlobalPluginManager
 import com.cncverse.stremiobridge.repo.PluginInstaller
 import com.cncverse.stremiobridge.repo.RepoManager
 import com.cncverse.stremiobridge.state.AvailablePlugin
+import com.cncverse.stremiobridge.state.InstalledPlugin
 import com.cncverse.stremiobridge.state.PluginInstallState
 import com.cncverse.stremiobridge.state.RepoEntry
 import com.cncverse.stremiobridge.state.RepoState
@@ -81,15 +82,18 @@ object BridgeRuntime {
      * plugin manager. Serialized by a mutex so app-startup preloads and
      * bridge starts never double-load. Skips the work when plugins are
      * already loaded.
+     *
+     * [installed] lets the caller hand over the list it already read from disk, so the
+     * start-up path parses installed_plugins.json once instead of twice.
      */
-    suspend fun ensurePluginsLoaded() = loadMutex.withLock {
+    suspend fun ensurePluginsLoaded(installed: List<InstalledPlugin>? = null) = loadMutex.withLock {
         if (GlobalPluginManager.isPluginsLoaded.value) return@withLock
-        doReloadPlugins()
+        doReloadPlugins(installed)
     }
 
     /** Unconditional plugin reload (after install/uninstall/settings changes). */
     suspend fun forceReloadPlugins() = loadMutex.withLock {
-        doReloadPlugins()
+        doReloadPlugins(null)
     }
 
     private val pluginMutationMutex = Mutex()
@@ -108,9 +112,10 @@ object BridgeRuntime {
         }
     }
 
-    private suspend fun doReloadPlugins() {
+    private suspend fun doReloadPlugins(installedOverride: List<InstalledPlugin>? = null) {
         initState()
-        val installed = withContext(Dispatchers.IO) { PluginInstaller.loadInstalledPlugins(cacheDir) }
+        val installed = installedOverride
+            ?: withContext(Dispatchers.IO) { PluginInstaller.loadInstalledPlugins(cacheDir) }
         RepoState.setInstalledPlugins(installed)
         installed.forEach { RepoState.setInstallState(it.internalName, PluginInstallState.Installed) }
         val cs3Files = PluginInstaller.getInstalledFiles(cacheDir)
@@ -261,6 +266,8 @@ object BridgeRuntime {
      *  4. Start the Ktor Stremio HTTP server
      */
     suspend fun startBridge(preferredPort: Int = 8080) {
+        val startupStart = kotlin.time.TimeSource.Monotonic.markNow()
+        fun elapsedMs() = startupStart.elapsedNow().inWholeMilliseconds
         ServerState.updateStatus(ServerStatus.Starting("Loading plugin registry…"))
         initState()
         RepoManager.loadSavedRepos()
@@ -270,7 +277,9 @@ object BridgeRuntime {
                 .onFailure { ServerState.warn("Shared-file check failed: ${it.message}") }
                 .getOrDefault(0)
         }
-        // Drop extensions whose repo was deleted + stray .cs3/.jar files left by older builds
+        // Drop extensions whose repo was deleted + stray .cs3/.jar files left by older builds.
+        // This stays on the start-up path: it decides which files belong to an installed
+        // plugin, so it has to run before the plugins are loaded from disk.
         val pruned = withContext(Dispatchers.IO) {
             runCatching { PluginInstaller.pruneOrphans(cacheDir, RepoState.repos.value.map { it.url }) }
                 .onFailure { ServerState.warn("Orphan cleanup failed: ${it.message}") }
@@ -279,6 +288,8 @@ object BridgeRuntime {
         // Plugins may have been preloaded at app start — drop the pruned ones from memory too
         if ((pruned.isNotEmpty() || separated > 0) && GlobalPluginManager.isPluginsLoaded.value) forceReloadPlugins()
 
+        // The installed list is read ONCE here and handed to the plugin loader, so the
+        // start-up path no longer parses installed_plugins.json twice.
         val installed = withContext(Dispatchers.IO) { PluginInstaller.loadInstalledPlugins(cacheDir) }
         RepoState.setInstalledPlugins(installed)
         installed.forEach { RepoState.setInstallState(it.internalName, PluginInstallState.Installed) }
@@ -317,8 +328,10 @@ object BridgeRuntime {
 
         // Initial plugin load (no-op if already loaded at app startup)
         ServerState.updateStatus(ServerStatus.Starting("Loading plugins…"))
-        runCatching { ensurePluginsLoaded() }
+        val pluginLoadStart = kotlin.time.TimeSource.Monotonic.markNow()
+        runCatching { ensurePluginsLoaded(installed) }
             .onFailure { e -> ServerState.warn("Plugin load failed: ${e.message}") }
+        val pluginLoadMs = pluginLoadStart.elapsedNow().inWholeMilliseconds
 
         // Bounded safety wait for a load kicked off elsewhere
         ServerState.updateStatus(ServerStatus.Starting("Waiting for plugins…"))
@@ -346,6 +359,10 @@ object BridgeRuntime {
             )
         )
         ServerState.info("🎬 Bridge running at http://$ipAddress:$boundPort/manifest.json")
+        ServerState.info(
+            "⏱ Bridge start: plugins=${pluginLoadMs}ms total=${elapsedMs()}ms " +
+                "(plugins=${installed.size}, separated=$separated)",
+        )
 
         // Load every home page (genres + items) once the server is ready; StremioServer
         // refreshes them every 30 minutes after that

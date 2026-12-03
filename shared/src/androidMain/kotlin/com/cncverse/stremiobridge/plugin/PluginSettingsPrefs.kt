@@ -53,20 +53,37 @@ object PluginSettingsPrefs {
      * Registers keys already stored in this plugin's preference file. Some
      * plugins (e.g. Clown IPTV) only read a key from their settings dialog, so
      * they would otherwise show "No settings discovered yet".
+     *
+     * This is deliberately NOT part of the plugin load path: it reads the whole
+     * shared_prefs directory, and doing it once per plugin at boot meant reading
+     * every preference file 55 times before the bridge could answer a request.
+     * Call [scanExistingForAll] when the settings UI is opened instead.
      */
     fun scanExisting(context: Context, pluginInternalName: String) {
+        scanExistingForAll(context, listOf(pluginInternalName))
+    }
+
+    /**
+     * One pass over the app's shared_prefs directory that registers the stored keys
+     * of every given plugin.
+     */
+    fun scanExistingForAll(context: Context, pluginInternalNames: Collection<String>) {
+        val plugins = pluginInternalNames
+            .map { it to normalize(it) }
+            .filter { it.second.length >= 3 }
+        if (plugins.isEmpty()) return
         val dir = File(context.applicationInfo.dataDir, "shared_prefs")
-        val normalizedPlugin = normalize(pluginInternalName)
-        if (normalizedPlugin.length < 3) return
         val files = runCatching { dir.listFiles() }.getOrNull() ?: return
         val entryPattern = Regex("<(boolean|string|long|int|float|set)\\s+name=\"([^\"]+)\"")
         files.forEach { file ->
             if (!file.name.endsWith(".xml")) return@forEach
             val prefName = file.name.removeSuffix(".xml")
             val normalizedPref = normalize(prefName)
-            if (normalizedPref.length < 3 ||
-                !(normalizedPlugin.contains(normalizedPref) || normalizedPref.contains(normalizedPlugin))
-            ) return@forEach
+            if (normalizedPref.length < 3) return@forEach
+            val matched = plugins.filter { (_, normalizedPlugin) ->
+                normalizedPlugin.contains(normalizedPref) || normalizedPref.contains(normalizedPlugin)
+            }
+            if (matched.isEmpty()) return@forEach
             val xml = runCatching { file.readText() }.getOrNull() ?: return@forEach
             entryPattern.findAll(xml).forEach { match ->
                 val type = when (match.groupValues[1].lowercase()) {
@@ -78,9 +95,11 @@ object PluginSettingsPrefs {
                     else -> "String"
                 }
                 val key = match.groupValues[2]
-                PluginSettingsSchemaRegistry.register(
-                    pluginInternalName, key, type, null, storageKey(prefName, key)
-                )
+                matched.forEach { (pluginName, _) ->
+                    PluginSettingsSchemaRegistry.register(
+                        pluginName, key, type, null, storageKey(prefName, key)
+                    )
+                }
             }
         }
     }

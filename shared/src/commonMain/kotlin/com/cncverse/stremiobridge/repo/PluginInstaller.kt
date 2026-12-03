@@ -99,6 +99,8 @@ object PluginInstaller {
     private fun pluginFileBase(fileName: String): String = when {
         fileName.endsWith(".cs3") -> fileName.removeSuffix(".cs3")
         fileName.endsWith(".dex") -> fileName.removeSuffix(".dex")
+        // Cached plugin manifest (written next to the .cs3 by the Android loader).
+        fileName.endsWith(".manifest.json") -> fileName.removeSuffix(".manifest.json")
         convertedJarSuffix.containsMatchIn(fileName) -> fileName.replace(convertedJarSuffix, "")
         else -> fileName
     }

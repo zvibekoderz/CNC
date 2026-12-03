@@ -70,15 +70,31 @@ actual class PluginLoader(private val context: Context) {
     ): List<LoadedPluginInfo> = withContext(Dispatchers.IO) {
         configureAppClientNetwork()
         val pluginContext = awaitPluginContext()
+        val timings = ArrayList<Pair<String, Long>>()
         val loadedList = plugins.mapNotNull { plugin ->
             val file = cs3Files[plugin.internalName] ?: run {
                 ServerState.warn("No .cs3 file for '${plugin.name}', skipping")
                 return@mapNotNull plugin.toLoadedPluginInfo(apiRegistered = false)
             }
-            loadSinglePlugin(file, plugin, pluginContext)
+            val started = android.os.SystemClock.elapsedRealtime()
+            val info = loadSinglePlugin(file, plugin, pluginContext)
+            timings += plugin.name to (android.os.SystemClock.elapsedRealtime() - started)
+            info
         }
         preWarmPluginHosts()
+        logLoadTimings(timings)
         loadedList
+    }
+
+    /** Startup cost of the plugin load: total plus the few plugins that dominate it. */
+    private fun logLoadTimings(timings: List<Pair<String, Long>>) {
+        if (timings.isEmpty()) return
+        val total = timings.sumOf { it.second }
+        val slowest = timings.sortedByDescending { it.second }.take(5)
+            .joinToString(", ") { "${it.first}=${it.second}ms" }
+        val msg = "Plugin load timings: ${timings.size} plugin(s), ${total}ms total (slowest: $slowest)"
+        Log.i(TAG, msg)
+        ServerState.info(msg)
     }
 
     private fun configureAppClientNetwork() {
@@ -156,20 +172,26 @@ actual class PluginLoader(private val context: Context) {
             // Load the extracted .dex file instead of the .cs3
             val loader = PathClassLoader(dexFile.absolutePath, context.classLoader)
 
-            val manifest = try {
-                java.util.zip.ZipFile(file).use { zip ->
-                    val entry = zip.getEntry("manifest.json") ?: return@use null
-                    InputStreamReader(zip.getInputStream(entry)).use { reader ->
-                        manifestJson.decodeFromString<PluginManifest>(reader.readText())
+            val manifest = readCachedManifest(file)
+                ?: run {
+                    val parsed = try {
+                        java.util.zip.ZipFile(file).use { zip ->
+                            val entry = zip.getEntry("manifest.json") ?: return@use null
+                            InputStreamReader(zip.getInputStream(entry)).use { reader ->
+                                manifestJson.decodeFromString<PluginManifest>(reader.readText())
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        null
                     }
+                    if (parsed != null) writeCachedManifest(file, parsed)
+                    parsed
                 }
-            } catch (e: Throwable) {
-                null
-            } ?: run {
-                ServerState.error("No manifest.json in '${data.name}'")
-                StremioServer.loadedApis.add(MetadataOnlyWrapper(data))
-                return data.toLoadedPluginInfo(apiRegistered = false)
-            }
+                ?: run {
+                    ServerState.error("No manifest.json in '${data.name}'")
+                    StremioServer.loadedApis.add(MetadataOnlyWrapper(data))
+                    return data.toLoadedPluginInfo(apiRegistered = false)
+                }
 
             val pluginClassName = manifest.pluginClassName ?: run {
                 ServerState.error("No pluginClassName in manifest for '${data.name}'")
@@ -180,9 +202,11 @@ actual class PluginLoader(private val context: Context) {
             // Lets CloudStreamApp.get/setKey attribute settings reads to this
             // plugin, so the built-in Settings dialog can render and save them.
             PluginCallContext.register(data.internalName, pluginClassName, loader)
-            PluginSettingsPrefs.scanExisting(pluginContext.applicationContext, data.internalName)
+            // NOTE: the discovery of keys that a plugin already stored is NOT done here.
+            // It reads every shared_prefs file for every plugin (55× the whole prefs dir
+            // at boot); it now runs on demand when the Settings dialog is opened.
 
-            val apisBefore = getApiHolderProviders(loader).toSet()
+            val apisBefore = apiHolderSnapshot(loader).toSet()
 
             val pluginClass = loader.loadClass(pluginClassName)
             val pluginInstance = pluginClass.getDeclaredConstructor().newInstance()
@@ -209,6 +233,7 @@ actual class PluginLoader(private val context: Context) {
                 ?: findMethodInHierarchy(pluginClass, "load")
 
             PluginCallContext.beginLoad(data.internalName)
+            val loadStarted = android.os.SystemClock.elapsedRealtime()
             try {
                 if (loadMethodWithContext != null) {
                     loadMethodWithContext.invoke(pluginInstance, pluginContext)
@@ -217,13 +242,15 @@ actual class PluginLoader(private val context: Context) {
                 }
             } finally {
                 PluginCallContext.endLoad()
+                val loadMs = android.os.SystemClock.elapsedRealtime() - loadStarted
+                Log.i(TAG, "Plugin '${data.name}': load() took ${loadMs}ms")
             }
 
             loadedPlugins[data.internalName] = pluginInstance
 
             val hasSettings = getOpenSettings(pluginInstance) != null
 
-            val newApis = getApiHolderProviders(loader)
+            val newApis = apiHolderSnapshot(loader, forceRefresh = true)
                 .filterNot { apisBefore.contains(it) }
 
             if (newApis.isEmpty()) {
@@ -279,21 +306,73 @@ actual class PluginLoader(private val context: Context) {
         }
     }
 
-    private fun getApiHolderProviders(loader: ClassLoader): List<Any> {
-        return try {
-            val holderClass = try {
-                loader.loadClass("com.lagradost.cloudstream3.APIHolder")
-            } catch (_: ClassNotFoundException) {
-                Class.forName("com.lagradost.cloudstream3.APIHolder")
-            }
-            val companionField = holderClass.getDeclaredField("INSTANCE").also { it.isAccessible = true }
-            val companion = companionField.get(null)
-            val method = companion.javaClass.getMethod("getAllProviders")
-            @Suppress("UNCHECKED_CAST")
-            method.invoke(companion) as? List<Any> ?: emptyList()
-        } catch (_: Exception) {
-            emptyList()
+    /**
+     * APIHolder snapshot cache.
+     *
+     * The provider list lives in a global registry, so the loader diffed "before" and
+     * "after" every plugin to find out which providers that plugin registered. Loading is
+     * serial, so the "before" list of plugin N is the "after" list of plugin N-1: the
+     * snapshot is only re-read through reflection when it can have changed (after a
+     * plugin loaded) instead of twice per plugin.
+     */
+    private var apiHolderClassCache: Class<*>? = null
+    private var apiHolderProvidersCache: List<Any> = emptyList()
+
+    private fun resolveApiHolderClass(loader: ClassLoader): Class<*>? = try {
+        try {
+            loader.loadClass("com.lagradost.cloudstream3.APIHolder")
+        } catch (_: ClassNotFoundException) {
+            Class.forName("com.lagradost.cloudstream3.APIHolder")
         }
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun readApiHolderProviders(holderClass: Class<*>): List<Any> = try {
+        val companionField = holderClass.getDeclaredField("INSTANCE").also { it.isAccessible = true }
+        val companion = companionField.get(null)
+        val method = companion.javaClass.getMethod("getAllProviders")
+        @Suppress("UNCHECKED_CAST")
+        // Copy: the registry mutates in place while plugins register themselves.
+        (method.invoke(companion) as? List<Any> ?: emptyList()).toList()
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    /**
+     * Current provider list for the APIHolder this loader resolves.
+     *
+     * @param forceRefresh re-read the registry (needed after a plugin loaded, because
+     *   the plugin may have registered new providers).
+     */
+    private fun apiHolderSnapshot(loader: ClassLoader, forceRefresh: Boolean = false): List<Any> {
+        val holderClass = resolveApiHolderClass(loader) ?: return emptyList()
+        if (!forceRefresh && holderClass === apiHolderClassCache) return apiHolderProvidersCache
+        val providers = readApiHolderProviders(holderClass)
+        apiHolderClassCache = holderClass
+        apiHolderProvidersCache = providers
+        return providers
+    }
+
+    /**
+     * Sidecar cache for the plugin manifest.
+     *
+     * manifest.json lives inside the .cs3 zip; reading it meant opening and parsing a
+     * zip entry for every plugin on every boot. The parsed manifest is cached next to
+     * the .cs3 and invalidated when the .cs3 is newer.
+     */
+    private fun manifestCacheFile(file: File): File =
+        File(file.parentFile, "${file.nameWithoutExtension}.manifest.json")
+
+    private fun readCachedManifest(file: File): PluginManifest? {
+        val cache = manifestCacheFile(file)
+        if (!cache.exists() || cache.lastModified() < file.lastModified()) return null
+        return runCatching { manifestJson.decodeFromString<PluginManifest>(cache.readText()) }.getOrNull()
+    }
+
+    private fun writeCachedManifest(file: File, manifest: PluginManifest) {
+        val cache = manifestCacheFile(file)
+        runCatching { cache.writeText(manifestJson.encodeToString(manifest)) }
     }
 
     private fun setFieldViaReflection(obj: Any, fieldName: String, value: Any) {
@@ -362,6 +441,8 @@ actual class PluginLoader(private val context: Context) {
         StremioServer.loadedApis.clear()
         registeredApis.clear()
         loadedPlugins.clear()
+        apiHolderClassCache = null
+        apiHolderProvidersCache = emptyList()
         ServerState.info("All plugins unloaded")
     }
 }

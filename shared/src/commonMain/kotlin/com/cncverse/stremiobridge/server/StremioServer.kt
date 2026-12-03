@@ -1049,6 +1049,9 @@ object StremioServer {
 
     suspend fun fetchCatalogDefsForApi(api: MainApiWrapper): List<StremioCatalogDef> {
         val sections = try {
+            // The manifest is no longer blocked on this sweep, so the sections may take
+            // their time: a provider that answers between 12 s and 25 s still contributes
+            // its genre catalogues to the manifest.
             withTimeoutOrNull(25_000) {
                 api.getMainPageSections()
             } ?: emptyList()
@@ -1110,14 +1113,18 @@ object StremioServer {
     private val firstCatalogDefs = kotlinx.coroutines.CompletableDeferred<Unit>()
 
     /**
-     * The first manifest a player fetches should already list each extension's
-     * home-page sections as genres: start the home-page load if nobody has yet
-     * and wait for the genres (bounded, so the player never hangs).
+     * Makes sure the catalog-definition refresh is running — but never waits for it.
+     *
+     * The manifest used to block up to 30 s for the first refresh to publish the genres.
+     * On a slow TV link that refresh needs minutes, so every /manifest.json request held a
+     * Ktor worker for 30 s at a time and the add-on looked dead long after the port was
+     * bound (TV measurement: port bound after 47 s, first successful manifest after 220 s).
+     * The manifest is now answered immediately from the cached/default catalog definitions
+     * and picks up the genres as soon as the background refresh publishes them.
      */
-    private suspend fun awaitFirstCatalogDefs() {
+    private fun ensureCatalogDefsRefreshStarted() {
         if (firstCatalogDefs.isCompleted || loadedApis.isEmpty()) return
         if (!isRefreshing.get()) manifestRefreshScope.launch { refreshManifestAndHomepages() }
-        withTimeoutOrNull(30_000) { firstCatalogDefs.await() }
     }
 
     fun stopPeriodicRefreshJob() {
@@ -1180,8 +1187,11 @@ object StremioServer {
             val newHomePageCache = ConcurrentHashMap<String, List<StremioMeta>>()
 
             // 2. Fetch fresh catalog definitions (sections/genres) with bounded concurrency.
-            // Kept low: this is background work and must leave room for live requests.
-            val sem = Semaphore(3)
+            // These are cheap "list my sections" calls, so 5 at a time keeps the phase short
+            // (it used to be 3, and with a 25 s per-provider timeout the phase took ~3 min
+            // on the TV) while still leaving plenty of room for live requests.
+            val sem = Semaphore(5)
+            val defsStart = kotlin.time.TimeSource.Monotonic.markNow()
             coroutineScope {
                 apis.map { api ->
                     async(pluginDispatcher) {
@@ -1196,20 +1206,28 @@ object StremioServer {
                     }
                 }.awaitAll()
             }
-            // Genres are known now: publish them right away (the manifest waits for this),
+            ServerState.info(
+                "⏱ Catalog definitions for ${apis.size} provider(s) in " +
+                    "${defsStart.elapsedNow().inWholeMilliseconds}ms",
+            )
+            // Genres are known now: publish them right away (the manifest picks these up),
             // the home-page items follow below
             providerCatalogCache.putAll(newProviderCatalogs)
             firstCatalogDefs.complete(Unit)
 
-            // 3. Pre-warm home page catalogs into newHomePageCache
+            // 3. Pre-warm home page catalogs into newHomePageCache.
+            // This is a pure cache warm for 200+ catalogues, so it runs on its own small
+            // pool: it must never compete with live requests for bandwidth/CPU.
+            val warmSem = Semaphore(2)
             val catalogsToPrewarm = newProviderCatalogs.values.flatten().distinctBy { it.id }
             ServerState.info("🔥 Pre-warming ${catalogsToPrewarm.size} fresh home page(s)…")
+            val warmStart = kotlin.time.TimeSource.Monotonic.markNow()
             coroutineScope {
                 catalogsToPrewarm.map { cat ->
                     async(pluginDispatcher) {
-                        sem.withPermit {
+                        warmSem.withPermit {
                             runCatching {
-                                val metas = withTimeoutOrNull(15_000) {
+                                val metas = withTimeoutOrNull(10_000) {
                                     fetchCatalogItemsDirect(cat.type, cat.id, null, 0, null)
                                 }
                                 if (!metas.isNullOrEmpty()) {
@@ -1223,6 +1241,10 @@ object StremioServer {
                     }
                 }.awaitAll()
             }
+            ServerState.info(
+                "⏱ Pre-warmed ${newHomePageCache.size} home page(s) in " +
+                    "${warmStart.elapsedNow().inWholeMilliseconds}ms",
+            )
 
             // 4. ATOMIC UPDATE: Stale data was served during the entire fetch above.
             // Now that EVERYTHING is fetched, publish the new data to the live caches!
@@ -1252,7 +1274,7 @@ object StremioServer {
         val catalogs = if (ServerState.disableCatalogsGlobally) {
             emptyList()
         } else {
-            awaitFirstCatalogDefs()
+            ensureCatalogDefsRefreshStarted()
             loadedApis.filter { !isGloballyDisabled(it) }.flatMap { api ->
                 providerCatalogCache[api.internalName] ?: defaultCatalogDefsForApi(api)
             }.distinctBy { it.id }

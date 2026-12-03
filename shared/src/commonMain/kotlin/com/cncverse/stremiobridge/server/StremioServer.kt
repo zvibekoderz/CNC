@@ -362,6 +362,64 @@ object StremioServer {
     @Volatile private var configLoadedFrom: String? = null
 
     /**
+     * The manifest of the last successful run.
+     *
+     * The bridge binds its HTTP port before the extensions are loaded (loading 59
+     * extensions takes ~30 s). A player that asked for /manifest.json in that window
+     * used to get an add-on with no catalogs at all; now it gets the manifest of the
+     * previous run, so the add-on looks complete from the first second and the
+     * catalog list only changes once the live data is ready.
+     */
+    @Volatile private var manifestSnapshot: StremioManifest? = null
+    @Volatile private var manifestSnapshotHash: Int? = null
+
+    private val snapshotJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = false
+    }
+
+    private fun manifestSnapshotFile(cacheDir: String) = File(cacheDir, "manifest_snapshot.json")
+
+    /** Reads the manifest of the last run (served until the extensions are loaded). */
+    fun loadManifestSnapshot(cacheDir: String) {
+        runCatching {
+            val file = manifestSnapshotFile(cacheDir)
+            if (!file.exists()) return
+            manifestSnapshot = snapshotJson.decodeFromString<StremioManifest>(file.readText())
+            // Force the next live manifest to be written again (it may differ).
+            manifestSnapshotHash = null
+            ServerState.info(
+                "Loaded manifest snapshot: ${manifestSnapshot?.catalogs?.size} catalog(s) " +
+                    "from the previous run",
+            )
+        }.onFailure { ServerState.warn("Manifest snapshot unreadable: ${it.message}") }
+    }
+
+    /**
+     * Keeps the manifest of the last run on disk so the next cold start can serve it
+     * immediately. The write happens in the background and only when the manifest
+     * actually changed.
+     */
+    private fun persistManifestSnapshot(manifest: StremioManifest, hash: Int) {
+        if (manifestSnapshotHash == hash) return
+        manifestSnapshot = manifest
+        manifestSnapshotHash = hash
+        val dir = configLoadedFrom ?: return
+        manifestRefreshScope.launch(Dispatchers.IO) {
+            runCatching {
+                val file = manifestSnapshotFile(dir)
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(snapshotJson.encodeToString(manifest))
+                if (!tmp.renameTo(file)) {
+                    file.writeText(tmp.readText())
+                    tmp.delete()
+                }
+            }.onFailure { ServerState.warn("Manifest snapshot write failed: ${it.message}") }
+        }
+    }
+
+    /**
      * Loads the saved configuration (disabled extensions, stream preferences,
      * catalogs switch, formatter, stream cache) from [cacheDir] once. Called at app
      * start so the settings screens edit the real, persisted values before the
@@ -387,6 +445,8 @@ object StremioServer {
         if (engine != null) return activePort
         if (cacheDir != null) {
             loadConfig(cacheDir)
+            // The manifest of the last run: served until the extensions are loaded.
+            loadManifestSnapshot(cacheDir)
         } else {
             val defaultCache = System.getProperty("user.home") + "/.cncverse_bridge"
             com.cncverse.stremiobridge.cache.StreamCacheManager.init(defaultCache)
@@ -1086,6 +1146,10 @@ object StremioServer {
      */
     fun initFastCatalogs() {
         val apis = loadedApis.toList()
+        // No extension loaded (yet): keep the cache as it is. The server may be
+        // started before the extensions are loaded, and clearing the cache then
+        // would drop the catalog definitions of the previous run.
+        if (apis.isEmpty()) return
         for (api in apis) {
             if (!providerCatalogCache.containsKey(api.internalName)) {
                 providerCatalogCache[api.internalName] = defaultCatalogDefsForApi(api)
@@ -1176,6 +1240,12 @@ object StremioServer {
 
     private suspend fun refreshManifestAndHomepagesInner() {
         run {
+            if (!com.cncverse.stremiobridge.plugin.GlobalPluginManager.isPluginsLoaded.value) {
+                // The extensions are still loading: a refresh now would only see half of
+                // them and would waste the TV's network while the bridge is starting.
+                ServerState.info("Skipping manifest refresh — extensions are still loading")
+                return
+            }
             ServerState.info("🔄 Refreshing home pages & provider manifest catalogs in background…")
             val apis = loadedApis.toList()
             if (apis.isEmpty()) return
@@ -1266,8 +1336,17 @@ object StremioServer {
     /**
      * Builds the Stremio manifest from [providerCatalogCache]: every enabled extension's
      * catalogs with its home-page sections as genres, minus catalogs hidden in the app.
+     *
+     * While the extensions are still loading, the manifest of the previous run is
+     * served instead: the port is already bound at that point and a player must not
+     * see an add-on without catalogs.
      */
     suspend fun buildManifest(): StremioManifest {
+        if (!com.cncverse.stremiobridge.plugin.GlobalPluginManager.isPluginsLoaded.value &&
+            !ServerState.disableCatalogsGlobally
+        ) {
+            manifestSnapshot?.let { return it }
+        }
         val types = listOf("movie", "series", "other", "tv")
         val prefs = streamPrefs
 
@@ -1286,7 +1365,7 @@ object StremioServer {
         val configHash = (catalogs.joinToString(",") { it.id + it.extra.size }.hashCode() xor catalogs.size)
             .let { kotlin.math.abs(it) % 10000 }
 
-        return StremioManifest(
+        val manifest = StremioManifest(
             id          = "com.cncverse.stremiobridge",
             version     = "1.0.$configHash",
             name        = "CNCVerse Bridge",
@@ -1297,6 +1376,14 @@ object StremioServer {
             catalogs    = catalogs,
             behaviorHints = BehaviorHints(configurable = false),
         )
+        // Only a complete manifest is worth keeping: a half-loaded extension set (or
+        // an empty one) must never overwrite the snapshot of the last run.
+        if (hasCatalogs &&
+            com.cncverse.stremiobridge.plugin.GlobalPluginManager.isPluginsLoaded.value
+        ) {
+            persistManifestSnapshot(manifest, configHash)
+        }
+        return manifest
     }
 
     /** Every catalog an enabled extension offers (`<type>/<id>` \u2192 name), for the app's catalog switches. */

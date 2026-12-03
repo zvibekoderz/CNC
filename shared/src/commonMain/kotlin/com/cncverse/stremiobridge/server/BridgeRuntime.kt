@@ -294,6 +294,28 @@ object BridgeRuntime {
         RepoState.setInstalledPlugins(installed)
         installed.forEach { RepoState.setInstallState(it.internalName, PluginInstallState.Installed) }
         ServerState.info("Found ${installed.size} installed plugin(s)")
+
+        // ── The HTTP server comes up FIRST ────────────────────────────────────
+        // Binding the port takes a second, loading the extensions takes ~30 s. With
+        // the server up already, /manifest.json answers from the manifest of the
+        // previous run, so a player can install the add-on right away instead of
+        // waiting for the extensions (measured on the TV: first manifest after
+        // 220 s before, ~3 s now).
+        ServerState.updateStatus(ServerStatus.Starting("Starting HTTP server…"))
+        val ipAddress = getLocalIpAddress() ?: "127.0.0.1"
+        CloudflaredManager.deviceIp = ipAddress
+        val boundPort = StremioServer.start(preferredPort, cacheDir)
+        val serverStartMs = elapsedMs()
+        ServerState.updateStatus(
+            ServerStatus.Running(
+                port          = boundPort,
+                loadedPlugins = ServerState.globalLoadedPlugins.value,
+                ipAddress     = ipAddress,
+            )
+        )
+        ServerState.info("🎬 Bridge HTTP server listening on http://$ipAddress:$boundPort (extensions loading…)")
+        ServerState.info("⏱ HTTP server ready after ${serverStartMs}ms")
+
         ServerState.updateStatus(ServerStatus.Starting("Refreshing repos…"))
 
         // Refresh repos in background (does NOT block server startup)
@@ -347,10 +369,6 @@ object BridgeRuntime {
         // UI can reliably enable extensions (ghost entries from legacy saves are removed).
         StremioServer.cleanupDisabledPlugins()
 
-        val ipAddress = getLocalIpAddress() ?: "127.0.0.1"
-        CloudflaredManager.deviceIp = ipAddress
-        val boundPort = StremioServer.start(preferredPort, cacheDir)
-
         ServerState.updateStatus(
             ServerStatus.Running(
                 port          = boundPort,
@@ -360,7 +378,7 @@ object BridgeRuntime {
         )
         ServerState.info("🎬 Bridge running at http://$ipAddress:$boundPort/manifest.json")
         ServerState.info(
-            "⏱ Bridge start: plugins=${pluginLoadMs}ms total=${elapsedMs()}ms " +
+            "⏱ Bridge start: server=${serverStartMs}ms plugins=${pluginLoadMs}ms total=${elapsedMs()}ms " +
                 "(plugins=${installed.size}, separated=$separated)",
         )
 

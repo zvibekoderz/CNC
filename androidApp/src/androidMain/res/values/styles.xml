@@ -26,6 +26,17 @@
         <item name="bottomSheetDialogTheme">@style/AmoledBottomSheetDialogTheme</item>
     </style>
 
+    <!-- Headless Android TV entry: no visible window, no preview animation -->
+    <style name="HeadlessAppTheme" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+
     <style name="AmoledBottomSheetDialogTheme" parent="Theme.MaterialComponents.BottomSheetDialog">
         <item name="bottomSheetStyle">@style/AmoledBottomSheetStyle</item>
     </style>
@@ -36,4 +47,3 @@
         <item name="behavior_skipCollapsed">false</item>
     </style>
 </resources>
-

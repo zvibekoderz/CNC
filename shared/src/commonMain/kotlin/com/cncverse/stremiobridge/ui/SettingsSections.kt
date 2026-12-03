@@ -21,11 +21,15 @@ import com.cncverse.stremiobridge.cache.StreamCacheManager
 import com.cncverse.stremiobridge.format.StreamFormatter
 import com.cncverse.stremiobridge.format.StreamFormatterConfig
 import com.cncverse.stremiobridge.format.TemplateException
+import com.cncverse.stremiobridge.repo.LinkHealth
+import com.cncverse.stremiobridge.repo.RepoManager
 import com.cncverse.stremiobridge.server.StremioServer
 import com.cncverse.stremiobridge.state.ServerState
 import com.cncverse.stremiobridge.state.ServerStatus
 import com.cncverse.stremiobridge.tunnel.CloudflaredManager
 import com.cncverse.stremiobridge.tunnel.TunnelSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 
 // ── Cloudflare Tunnel ─────────────────────────────────────────────────────────
@@ -467,6 +471,54 @@ fun StreamsCard() {
             saved = "Saved — applies to the next stream request"
         }
         saved?.let { Text(it, color = Green400, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)) }
+    }
+}
+
+// ── Repo link health ──────────────────────────────────────────────────────────
+
+/** Shows which repo/download links are alive and lets the user retry isolated ones. */
+@Composable
+fun LinkHealthCard() {
+    var tick by remember { mutableStateOf(0) }
+    val records = remember(tick) { LinkHealth.snapshot() }
+    val now = System.currentTimeMillis()
+    val isolated = records.filter { it.blockedUntilMs > now }
+    val working = records.filter { it.successes > 0 && it.blockedUntilMs <= now }
+    val scope = rememberCoroutineScope()
+
+    AmoledCard(Modifier.fillMaxWidth()) {
+        SectionTitle(
+            "Repo link health",
+            "Working links are cached; dead mirrors are isolated and skipped until they recover.",
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StatTile("${working.size}", "Working", Green400, Modifier.weight(1f))
+            StatTile("${isolated.size}", "Isolated", Red400, Modifier.weight(1f))
+            StatTile("${records.size}", "Tracked", Violet300, Modifier.weight(1f))
+        }
+        if (isolated.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text("Isolated links", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            isolated.take(5).forEach { record ->
+                val minutes = (record.blockedUntilMs - now) / 60_000L
+                Text(
+                    "${record.url}  ·  retry in ${minutes}m",
+                    color = TextMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ActionButton("Retry isolated now", enabled = isolated.isNotEmpty()) {
+                LinkHealth.retryIsolated()
+                scope.launch(Dispatchers.IO) { RepoManager.refreshAllRepos() }
+                tick++
+            }
+            ActionButton("Forget history", danger = true, enabled = records.isNotEmpty()) {
+                LinkHealth.clear()
+                tick++
+            }
+        }
     }
 }
 

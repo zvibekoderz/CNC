@@ -1,11 +1,13 @@
 package com.cncverse.stremiobridge.plugin
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.res.AssetManager
 import android.content.res.Resources
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.appcompat.app.AppCompatActivity
 import com.lagradost.cloudstream3.plugins.Plugin
 import com.cncverse.stremiobridge.model.SitePlugin
 import com.cncverse.stremiobridge.model.StremioStream
@@ -37,6 +39,23 @@ private const val TAG = "PluginLoaderAndroid"
 private val manifestJson = Json { ignoreUnknownKeys = true }
 
 /**
+ * An AppCompatActivity that is never attached to a window. CNC Verse plugins
+ * require an AppCompatActivity when their load(Context) runs, but Android does
+ * not allow a background service/boot receiver to start an Activity. This
+ * satisfies the type check without showing anything or needing a launch grant.
+ */
+private class HeadlessPluginContext(base: Context) : AppCompatActivity() {
+    init {
+        // No window exists, so Activity.setTheme() cannot be used here. The base
+        // context carries the app resources/plugins need during load(Context).
+        attachBaseContext(base)
+    }
+
+    override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences =
+        PluginSettingsPrefs.wrap(super.getSharedPreferences(name, mode), name ?: "default")
+}
+
+/**
  * Android implementation of [PluginLoader].
  * Uses PathClassLoader and Reflection (like JVM) since we don't have compile-time deps.
  */
@@ -50,7 +69,7 @@ actual class PluginLoader(private val context: Context) {
         cs3Files: Map<String, File>,
     ): List<LoadedPluginInfo> = withContext(Dispatchers.IO) {
         configureAppClientNetwork()
-        val pluginContext = awaitForegroundActivity()
+        val pluginContext = awaitPluginContext()
         val loadedList = plugins.mapNotNull { plugin ->
             val file = cs3Files[plugin.internalName] ?: run {
                 ServerState.warn("No .cs3 file for '${plugin.name}', skipping")
@@ -158,6 +177,11 @@ actual class PluginLoader(private val context: Context) {
                 return data.toLoadedPluginInfo(apiRegistered = false)
             }
 
+            // Lets CloudStreamApp.get/setKey attribute settings reads to this
+            // plugin, so the built-in Settings dialog can render and save them.
+            PluginCallContext.register(data.internalName, pluginClassName, loader)
+            PluginSettingsPrefs.scanExisting(pluginContext.applicationContext, data.internalName)
+
             val apisBefore = getApiHolderProviders(loader).toSet()
 
             val pluginClass = loader.loadClass(pluginClassName)
@@ -184,10 +208,15 @@ actual class PluginLoader(private val context: Context) {
             val noArgLoad = runCatching { pluginClass.getMethod("load") }.getOrNull()
                 ?: findMethodInHierarchy(pluginClass, "load")
 
-            if (loadMethodWithContext != null) {
-                loadMethodWithContext.invoke(pluginInstance, pluginContext)
-            } else if (noArgLoad != null) {
-                noArgLoad.invoke(pluginInstance)
+            PluginCallContext.beginLoad(data.internalName)
+            try {
+                if (loadMethodWithContext != null) {
+                    loadMethodWithContext.invoke(pluginInstance, pluginContext)
+                } else if (noArgLoad != null) {
+                    noArgLoad.invoke(pluginInstance)
+                }
+            } finally {
+                PluginCallContext.endLoad()
             }
 
             loadedPlugins[data.internalName] = pluginInstance
@@ -235,11 +264,19 @@ actual class PluginLoader(private val context: Context) {
         @Suppress("DEPRECATION")
         return Resources(assets, context.resources.displayMetrics, context.resources.configuration)
     }
-    private suspend fun awaitForegroundActivity(): Context {
-        if (PluginUIContext.currentActivity == null) {
-            ServerState.info("Waiting for the app screen before loading UI-dependent plugins")
+    private suspend fun awaitPluginContext(): Context {
+        PluginUIContext.currentActivity?.let { return it }
+
+        // CNC Verse plugins cast the load Context to AppCompatActivity. Starting a
+        // real Activity is blocked from a headless boot/service, so use an
+        // unattached AppCompatActivity that is never added to a window. Nothing
+        // is drawn on the TV, but the cast succeeds and settings can be recorded.
+        ServerState.info("No visible UI — using headless plugin context")
+        return withContext(Dispatchers.Main.immediate) {
+            val headless = HeadlessPluginContext(context.applicationContext)
+            PluginUIContext.currentActivity = headless
+            headless as Context
         }
-        return PluginUIContext.awaitActivity()
     }
 
     private fun getApiHolderProviders(loader: ClassLoader): List<Any> {

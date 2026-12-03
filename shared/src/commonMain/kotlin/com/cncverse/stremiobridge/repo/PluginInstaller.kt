@@ -3,6 +3,8 @@ package com.cncverse.stremiobridge.repo
 import com.cncverse.stremiobridge.model.SitePlugin
 import com.cncverse.stremiobridge.state.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -15,8 +17,28 @@ private val installedJson = Json { ignoreUnknownKeys = true; encodeDefaults = tr
  */
 object PluginInstaller {
 
+    /** Bounds parallel downloads so a big repo doesn't saturate the TV's network/CPU. */
+    private val downloadSemaphore = Semaphore(4)
+
     private fun installedFile(cacheDir: String) =
         File(cacheDir, "installed_plugins.json")
+
+    private fun installedFrom(ap: AvailablePlugin, file: File): InstalledPlugin {
+        val plugin = ap.plugin
+        return InstalledPlugin(
+            internalName = plugin.internalName,
+            displayName  = plugin.name,
+            version      = plugin.version,
+            fileHash     = plugin.fileHash,
+            repoUrl      = ap.repoEntry.url,
+            localPath    = file.absolutePath,
+            iconUrl      = plugin.iconUrl,
+            tvTypes      = plugin.tvTypes ?: emptyList(),
+            language     = plugin.language,
+            authors      = plugin.authors,
+            description  = plugin.description,
+        )
+    }
 
     /** Load persisted installed plugin list from disk. */
     fun loadInstalledPlugins(cacheDir: String): List<InstalledPlugin> {
@@ -46,20 +68,7 @@ object PluginInstaller {
 
         val file = PluginRepository.downloadPlugin(plugin, cacheDir, fileBaseFor(plugin.internalName, ap.repoEntry.url))
         return if (file != null) {
-            val installed = InstalledPlugin(
-                internalName = plugin.internalName,
-                displayName  = plugin.name,
-                version      = plugin.version,
-                fileHash     = plugin.fileHash,
-                repoUrl      = ap.repoEntry.url,
-                localPath    = file.absolutePath,
-                iconUrl      = plugin.iconUrl,
-                tvTypes      = plugin.tvTypes ?: emptyList(),
-                language     = plugin.language,
-                authors      = plugin.authors,
-                description  = plugin.description,
-            )
-            RepoState.markInstalled(installed)
+            RepoState.markInstalled(installedFrom(ap, file))
             saveInstalledPlugins(cacheDir)
             ServerState.info("Installed '${plugin.name}' v${plugin.version}")
             true
@@ -199,6 +208,53 @@ object PluginInstaller {
     }
 
     /**
+     * Reserves unique local file names for a batch of parallel downloads so two
+     * same-named extensions can never write to the same .cs3 at once.
+     */
+    fun reserveFileBases(plugins: List<AvailablePlugin>): Map<AvailablePlugin, String> {
+        val reserved = mutableSetOf<String>()
+        return plugins.associateWith { ap ->
+            var base = fileBaseFor(ap.plugin.internalName, ap.repoEntry.url)
+            if (!reserved.add(base)) {
+                var suffix = 2
+                while (!reserved.add("$base-$suffix")) suffix++
+                base = "$base-$suffix"
+            }
+            base
+        }
+    }
+
+    /** Downloads a batch with bounded concurrency, then commits the successful ones. */
+    suspend fun downloadBatch(
+        targets: Map<AvailablePlugin, String>,
+        cacheDir: String,
+    ): List<Pair<AvailablePlugin, File?>> = supervisorScope {
+        targets.map { (ap, base) ->
+            async(Dispatchers.IO) {
+                downloadSemaphore.withPermit {
+                    RepoState.setInstallState(ap.plugin.internalName, PluginInstallState.Installing("Downloading…"))
+                    ap to PluginRepository.downloadPlugin(ap.plugin, cacheDir, base)
+                }
+            }
+        }.awaitAll()
+    }
+
+    /** Commits the successful downloads from [downloadBatch] and persists the install list. */
+    fun commitDownloaded(results: List<Pair<AvailablePlugin, File?>>, cacheDir: String): Int {
+        var ok = 0
+        results.forEach { (ap, file) ->
+            if (file != null) {
+                RepoState.markInstalled(installedFrom(ap, file))
+                ok++
+            } else {
+                RepoState.setInstallState(ap.plugin.internalName, PluginInstallState.Failed("Download failed"))
+            }
+        }
+        saveInstalledPlugins(cacheDir)
+        return ok
+    }
+
+    /**
      * Startup fix for older installs: plugins whose names differ only in case or symbols
      * ("Reanime" from one repo, "ReAnime" from another) shared one .cs3, so both ran whichever
      * was downloaded last. The plugin whose hash the file matches keeps it; the others get a
@@ -244,53 +300,44 @@ object PluginInstaller {
     suspend fun autoUpdateInstalled(cacheDir: String) {
         val available = RepoState.availablePlugins.value
         val installed = RepoState.installedPlugins.value
-        val toUpdate = installed.filter { inst ->
-            RepoState.getInstallState(inst.internalName) is PluginInstallState.UpdateAvailable
-        }
-
-        toUpdate.forEach { inst ->
+        val targets = installed.mapNotNull { inst ->
+            if (RepoState.getInstallState(inst.internalName) !is PluginInstallState.UpdateAvailable) return@mapNotNull null
             val ap = available.find {
                 it.plugin.internalName == inst.internalName && it.repoEntry.url == inst.repoUrl
-            } ?: return@forEach
-
-            // 1. Snapshot the current globally-disabled state before touching anything.
+            } ?: return@mapNotNull null
+            // Snapshot the enabled/disabled state before touching anything.
             val wasDisabled = com.cncverse.stremiobridge.server.StremioServer.disabledPlugins
                 .contains(inst.internalName)
+            Triple(inst, ap, wasDisabled)
+        }
+        if (targets.isEmpty()) return
 
-            ServerState.info(
-                "Auto-updating '${inst.displayName}' " +
-                    "v${inst.version} → v${ap.plugin.version}…" +
-                    if (wasDisabled) " (was disabled)" else ""
-            )
+        ServerState.info("Auto-updating ${targets.size} extension(s) in parallel…")
+        // Download + hash-verify every new version before replacing any old file:
+        // a CDN may still serve the old build right after a release.
+        val bases = targets.associate { (inst, ap, _) -> ap to fileBaseFor(inst.internalName, inst.repoUrl) }
+        val results = downloadBatch(bases, cacheDir).associate { (ap, file) -> ap.plugin.internalName to file }
 
-            // 2. Download + verify the new version first. The old file and record are
-            //    only replaced once the new file passed its hash check: right after a
-            //    release the repo index already lists the new hash while GitHub/jsDelivr
-            //    still serve the old file for a few minutes — deleting first made the
-            //    extension vanish instead of staying on its current version.
-            val success = installPlugin(ap, cacheDir)
-
-            if (!success) {
-                // Keep running the installed version; retried on the next update check
+        targets.forEach { (inst, ap, wasDisabled) ->
+            val file = results[ap.plugin.internalName]
+            if (file == null) {
+                // Keep running the installed version; retried on the next check
                 RepoState.markInstalled(inst)
                 RepoState.setInstallState(inst.internalName, PluginInstallState.UpdateAvailable(ap.plugin.version))
-                saveInstalledPlugins(cacheDir)
                 ServerState.warn("Update of '${inst.displayName}' to v${ap.plugin.version} failed — keeping v${inst.version}")
                 return@forEach
             }
-
-            // 3. Restore the enabled/disabled state the plugin had before the update.
-            if (success) {
-                com.cncverse.stremiobridge.server.StremioServer.setPluginDisabled(
-                    inst.internalName,
-                    disabled = wasDisabled,
-                )
-                ServerState.info(
-                    "'${inst.displayName}' updated successfully — " +
-                        if (wasDisabled) "kept disabled" else "re-enabled"
-                )
-            }
+            RepoState.markInstalled(installedFrom(ap, file))
+            com.cncverse.stremiobridge.server.StremioServer.setPluginDisabled(
+                inst.internalName,
+                disabled = wasDisabled,
+            )
+            ServerState.info(
+                "'${inst.displayName}' updated successfully — " +
+                    if (wasDisabled) "kept disabled" else "re-enabled"
+            )
         }
+        saveInstalledPlugins(cacheDir)
     }
 
     /**
@@ -304,14 +351,22 @@ object PluginInstaller {
         if (missing.isEmpty()) return 0
         ServerState.warn("Re-downloading ${missing.size} installed extension(s) with a missing file: " +
             missing.joinToString { it.displayName })
-        var restored = 0
-        for (inst in missing) {
+        val pairs = missing.mapNotNull { inst ->
             val ap = available.find { it.plugin.internalName == inst.internalName && it.repoEntry.url == inst.repoUrl }
                 ?: available.find { it.plugin.internalName == inst.internalName }
-                ?: continue
-            if (installPlugin(ap, cacheDir)) restored++
-            else RepoState.markInstalled(inst) // keep the record; retried on the next check
+            ap?.let { it to fileBaseFor(inst.internalName, inst.repoUrl) }
         }
+        val results = downloadBatch(pairs.toMap(), cacheDir)
+        results.forEach { (ap, file) ->
+            if (file != null) {
+                RepoState.markInstalled(installedFrom(ap, file))
+            } else {
+                RepoState.setInstallState(ap.plugin.internalName, PluginInstallState.Failed("Download failed"))
+            }
+        }
+        // Keep records for anything we couldn't resolve/download; retried next check
+        val restored = results.count { it.second != null }
+        // Missing entries with no available plugin keep their original record in memory
         saveInstalledPlugins(cacheDir)
         return restored
     }

@@ -4,7 +4,6 @@ import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
@@ -22,11 +21,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cncverse.stremiobridge.state.*
 import kotlinx.coroutines.flow.StateFlow
-import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.window.DialogProperties
-import com.cncverse.stremiobridge.update.OtaUpdater
-import com.cncverse.stremiobridge.update.GithubRelease
-import kotlinx.coroutines.launch
 
 // ────────── AMOLED Color Palette ─────────────────────────────────────────────
 val AmoledBlack    = Color(0xFF000000)
@@ -113,15 +107,6 @@ fun MainScreen(
         val isRefreshing by RepoState.isRefreshing.collectAsState()
 
         var selectedDest by remember { mutableStateOf(NavDest.Server) }
-        var otaRelease by remember { mutableStateOf<GithubRelease?>(null) }
-        var downloadProgress by remember { mutableStateOf<Float?>(null) }
-        var isDownloading by remember { mutableStateOf(false) }
-        val coroutineScope = rememberCoroutineScope()
-        val uriHandler = LocalUriHandler.current
-
-        LaunchedEffect(Unit) {
-            otaRelease = OtaUpdater.checkForUpdate()
-        }
 
         val isCompact = windowWidthClass == WindowWidthSizeClass.Compact
 
@@ -130,90 +115,6 @@ fun MainScreen(
                 .fillMaxSize()
                 .background(AmoledBlack)
         ) {
-            if (otaRelease != null) {
-                AlertDialog(
-                    onDismissRequest = { },
-                    containerColor = AmoledCard,
-                    titleContentColor = TextPrimary,
-                    textContentColor = TextSecondary,
-                    shape = RoundedCornerShape(16.dp),
-                    title = { 
-                        Text("Update Available", fontWeight = FontWeight.Bold, fontSize = 20.sp) 
-                    },
-                    text = { 
-                        Column {
-                            Text("Version ${otaRelease!!.tagName} is available. Please download the latest release.", fontSize = 15.sp)
-                            
-                            if (otaRelease!!.body.isNotBlank()) {
-                                Spacer(modifier = Modifier.height(12.dp))
-                                Text("Release Notes:", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = TextPrimary)
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 120.dp)
-                                        .background(AmoledSurface, RoundedCornerShape(8.dp))
-                                        .padding(8.dp)
-                                ) {
-                                    androidx.compose.foundation.rememberScrollState().let { scrollState ->
-                                        Text(
-                                            text = otaRelease!!.body,
-                                            fontSize = 12.sp,
-                                            color = TextSecondary,
-                                            modifier = Modifier.verticalScroll(scrollState)
-                                        )
-                                    }
-                                }
-                            }
-                            if (downloadProgress != null) {
-                                Spacer(modifier = Modifier.height(20.dp))
-                                LinearProgressIndicator(
-                                    progress = { downloadProgress ?: 0f },
-                                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape),
-                                    color = Violet500,
-                                    trackColor = AmoledSurface,
-                                    strokeCap = StrokeCap.Round
-                                )
-                            }
-                        }
-                    },
-                    confirmButton = {
-                        Button(
-                            enabled = !isDownloading,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Violet500,
-                                contentColor = TextPrimary,
-                                disabledContainerColor = AmoledCard2,
-                                disabledContentColor = TextMuted
-                            ),
-                            shape = CircleShape,
-                            onClick = { 
-                                val apkAsset = otaRelease!!.assets.firstOrNull { it.name.endsWith(".apk") }
-                                if (apkAsset != null) {
-                                    isDownloading = true
-                                    coroutineScope.launch {
-                                        val path = OtaUpdater.downloadUpdate(apkAsset.downloadUrl, apkAsset.name) {
-                                            downloadProgress = it
-                                        }
-                                        if (path != null) {
-                                            com.cncverse.stremiobridge.update.installOtaUpdate(path)
-                                        } else {
-                                            uriHandler.openUri(otaRelease!!.htmlUrl)
-                                        }
-                                        isDownloading = false
-                                    }
-                                } else {
-                                    uriHandler.openUri(otaRelease!!.htmlUrl)
-                                }
-                            }
-                        ) {
-                            Text(if (isDownloading) "Downloading..." else "Download Now")
-                        }
-                    },
-                    properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)
-                )
-            }
-
             if (isCompact) {
                 // ── Bottom navigation layout ─────────────────────────────────
                 Column(modifier = Modifier.fillMaxSize()) {

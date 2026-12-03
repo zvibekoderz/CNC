@@ -48,6 +48,7 @@ fun SettingsScreen() {
             CatalogsCard()
             FormatterCard()
             StreamCacheCard()
+            LinkHealthCard()
 
             // About Section
             AmoledCard {

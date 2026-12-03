@@ -2,25 +2,17 @@ package com.cncverse.stremiobridge.android
 
 import android.app.Notification
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
-import android.content.Context
 import android.content.Intent
 import android.os.Binder
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import com.cncverse.stremiobridge.plugin.GlobalPluginManager
-import com.cncverse.stremiobridge.plugin.PluginLoader
-import com.cncverse.stremiobridge.repo.PluginInstaller
-import com.cncverse.stremiobridge.repo.RepoManager
 import com.cncverse.stremiobridge.server.BridgeRuntime
 import com.cncverse.stremiobridge.server.StremioServer
 import com.cncverse.stremiobridge.state.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
-import java.net.Inet4Address
-import java.net.NetworkInterface
 
 private const val TAG          = "StremioForegroundSvc"
 private const val NOTIF_ID     = 1001
@@ -33,7 +25,7 @@ private const val DEFAULT_PORT = 8080
  *  3. Auto-updates any installed plugins that have a newer version available
  *  4. Loads installed .cs3 plugins via PathClassLoader
  *  5. Starts the Ktor Stremio HTTP server
- *  6. Shows a persistent notification with server status
+ *  6. Keeps a silent, low-priority foreground notification (Android requirement)
  */
 class StremioForegroundService : Service() {
 
@@ -53,11 +45,12 @@ class StremioForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.i(TAG, "onStartCommand")
-        if (ServerState.status.value is ServerStatus.Running && StremioServer.isRunning) {
-            Log.i(TAG, "Server is already running, skipping restart.")
-            val ipAddress = getLocalIpAddress() ?: "localhost"
-            val loadedCount = ServerState.globalLoadedPlugins.value.count { it.apiRegistered }
-            startForeground(NOTIF_ID, buildNotification("Running on $ipAddress:${ServerState.serverPort} · $loadedCount plugins active"))
+        val status = ServerState.status.value
+        if (status is ServerStatus.Starting ||
+            (status is ServerStatus.Running && StremioServer.isRunning)
+        ) {
+            Log.i(TAG, "Server is already starting/running, skipping duplicate start.")
+            startForeground(NOTIF_ID, buildNotification("CNCVerse Bridge is running in the background"))
             return START_STICKY
         }
         startForeground(NOTIF_ID, buildNotification("Starting CNCVerse Bridge…"))
@@ -107,18 +100,17 @@ class StremioForegroundService : Service() {
     // ── Notification helpers ──────────────────────────────────────────────────
 
     private fun buildNotification(contentText: String): Notification {
-        val launchIntent = Intent(this, MainActivity::class.java).let {
-            PendingIntent.getActivity(this, 0, it,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        }
+        // Foreground services must post a notification on modern Android. Keep it
+        // silent and minimal so nothing pops up on a TV screen or in the status bar.
         return NotificationCompat.Builder(this, NOTIF_CHANNEL_ID)
             .setContentTitle("CNCVerse Bridge")
             .setContentText(contentText)
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentIntent(launchIntent)
             .setOngoing(true)
             .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .build()
     }
 
@@ -126,33 +118,5 @@ class StremioForegroundService : Service() {
         val notif = buildNotification(text)
         getSystemService(NotificationManager::class.java)
             .notify(NOTIF_ID, notif)
-    }
-
-    private fun getLocalIpAddress(): String? {
-        return try {
-            val interfaces = NetworkInterface.getNetworkInterfaces().asSequence().toList()
-            val preferred = interfaces.filter { iface ->
-                iface.isUp && !iface.isLoopback && !iface.isPointToPoint &&
-                (iface.name.contains("wlan", ignoreCase = true) ||
-                 iface.name.contains("eth", ignoreCase = true) ||
-                 iface.name.contains("en", ignoreCase = true))
-            }
-            val candidates = if (preferred.isNotEmpty()) preferred else interfaces.filter { iface ->
-                iface.isUp && !iface.isLoopback && !iface.isPointToPoint &&
-                !iface.name.contains("p2p", ignoreCase = true) &&
-                !iface.name.contains("dummy", ignoreCase = true) &&
-                !iface.name.contains("tun", ignoreCase = true) &&
-                !iface.name.contains("rmnet", ignoreCase = true)
-            }
-            candidates
-                .flatMap { it.inetAddresses.asSequence() }
-                .filterIsInstance<Inet4Address>()
-                .filter { !it.isLoopbackAddress && it.isSiteLocalAddress }
-                .map { it.hostAddress }
-                .sorted()
-                .firstOrNull()
-        } catch (e: Exception) {
-            null
-        }
     }
 }

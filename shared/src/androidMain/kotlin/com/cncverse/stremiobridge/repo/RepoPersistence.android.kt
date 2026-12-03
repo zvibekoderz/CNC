@@ -82,9 +82,17 @@ actual fun saveCachedAvailablePlugins(plugins: List<com.cncverse.stremiobridge.s
     prefs.edit().putString(KEY_AVAILABLE_PLUGINS_CACHE, raw).apply()
 }
 
-actual fun getExtensionSetting(key: String): String? =
-    com.lagradost.cloudstream3.CloudStreamApp.getSettings()[key]
+actual fun getExtensionSetting(key: String): String? {
+    if (com.cncverse.stremiobridge.plugin.PluginSettingsPrefs.isPrefStorageKey(key)) {
+        return com.cncverse.stremiobridge.plugin.PluginSettingsPrefs.read(key)
+    }
+    return com.lagradost.cloudstream3.CloudStreamApp.getSettings()[key]
+}
 
 actual fun setExtensionSetting(key: String, value: String?) {
+    if (com.cncverse.stremiobridge.plugin.PluginSettingsPrefs.isPrefStorageKey(key)) {
+        com.cncverse.stremiobridge.plugin.PluginSettingsPrefs.write(key, value)
+        return
+    }
     com.lagradost.cloudstream3.CloudStreamApp.setKey(key, value)
 }

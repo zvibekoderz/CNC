@@ -101,6 +101,7 @@ object BridgeRuntime {
         if (stateLoaded || cacheDir.isBlank()) return
         synchronized(this) {
             if (stateLoaded) return
+            com.cncverse.stremiobridge.repo.LinkHealth.configure(cacheDir)
             com.cncverse.stremiobridge.state.StreamTracker.init(cacheDir)
             StremioServer.loadConfig(cacheDir)
             stateLoaded = true
@@ -221,11 +222,12 @@ object BridgeRuntime {
             it.repoEntry.url == repoUrl && it.plugin.internalName !in before
         }
         if (toInstall.isEmpty()) return 0
-        ServerState.info("Downloading " + toInstall.size + " extension(s) from " + repoUrl)
-        var ok = 0
-        toInstall.forEach { ap ->
-            if (PluginInstaller.installPlugin(ap, cacheDir)) ok++
-        }
+        ServerState.info("Downloading ${toInstall.size} extension(s) from $repoUrl in parallel…")
+        // Reserve distinct file names first, then download with a bounded pool.
+        // One slow/dead mirror no longer holds up the whole repo.
+        val bases = PluginInstaller.reserveFileBases(toInstall)
+        val downloads = PluginInstaller.downloadBatch(bases, cacheDir)
+        val ok = PluginInstaller.commitDownloaded(downloads, cacheDir)
         if (ok > 0) {
             if (disableNewPluginsByDefault) {
                 RepoState.installedPlugins.value

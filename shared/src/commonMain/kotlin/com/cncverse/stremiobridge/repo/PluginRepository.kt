@@ -14,6 +14,7 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.security.MessageDigest
@@ -128,51 +129,113 @@ object PluginRepository {
         githubRawToJsDelivr(url)?.let { add(it) }
     }
 
+    private sealed class Attempt<out T> {
+        data class Ok<T>(val url: String, val value: T) : Attempt<T>()
+        data class Err(val url: String, val message: String) : Attempt<Nothing>()
+    }
+
+    /**
+     * Probes every usable candidate in parallel and returns the first *valid*
+     * response. Isolated URLs are skipped; a failure or an invalid body is
+     * recorded in [LinkHealth] so bad mirrors stop being tried. The original
+     * URL gets a short head start because a CDN mirror can serve stale files.
+     */
+    private suspend fun <T> fetchFirstWorking(
+        urls: List<String>,
+        label: String,
+        staggerMs: Long = 150L,
+        fetch: suspend (String) -> T,
+    ): Pair<String, T>? {
+        val candidates = LinkHealth.usable(urls)
+        if (candidates.isEmpty()) return null
+
+        return supervisorScope {
+            val channel = Channel<Attempt<T>>(Channel.RENDEZVOUS)
+            val jobs = candidates.mapIndexed { index, url ->
+                launch(Dispatchers.IO) {
+                    if (index > 0) delay(staggerMs * index)
+                    val attempt = try {
+                        Attempt.Ok(url, fetch(url))
+                    } catch (e: Exception) {
+                        Attempt.Err(url, e.message ?: e::class.simpleName ?: "failed")
+                    }
+                    channel.send(attempt)
+                }
+            }
+
+            var winner: Pair<String, T>? = null
+            var failures = 0
+            try {
+                withTimeout(20_000L) {
+                    while (winner == null && failures < jobs.size) {
+                        when (val attempt = channel.receive()) {
+                            is Attempt.Ok -> {
+                                LinkHealth.recordSuccess(attempt.url)
+                                winner = attempt.url to attempt.value
+                            }
+                            is Attempt.Err -> {
+                                failures++
+                                LinkHealth.recordFailure(attempt.url)
+                                ServerState.warn("$label failed from ${attempt.url}: ${attempt.message}")
+                            }
+                        }
+                    }
+                }
+            } catch (e: TimeoutCancellationException) {
+                ServerState.warn("$label timed out probing ${candidates.size} link(s)")
+            } finally {
+                jobs.forEach { it.cancel() }
+                channel.close()
+            }
+            winner
+        }
+    }
+
     /**
      * Fetches the top-level [CncRepository] manifest from [url].
      * Falls back to jsDelivr CDN mirror for GitHub raw URLs on failure.
      * Returns null on failure.
      */
-    suspend fun fetchRepoMeta(url: String): CncRepository? = withContext(Dispatchers.IO) {
-        val urls = getCandidateUrls(url)
-        for (candidate in urls) {
-            try {
-                val text = httpClient.get(candidate) {
-                    applyGitHubBrowserHeaders(candidate)
-                }.bodyAsText()
-                val result = repoJson.decodeFromString<CncRepository>(text)
-                if (candidate != url) ServerState.info("Fetched repo meta via CDN mirror")
-                return@withContext result
-            } catch (e: Exception) {
-                if (candidate == urls.last()) {
-                    ServerState.warn("Failed to fetch repo meta from $url: ${e.message}")
-                }
-            }
+    suspend fun fetchRepoMeta(url: String): CncRepository? {
+        val result = fetchFirstWorking(
+            urls = getCandidateUrls(url),
+            label = "Repo meta",
+            staggerMs = 350L, // metadata must be fresh: give the original a real head start
+        ) { candidate ->
+            val text = httpClient.get(candidate) {
+                applyGitHubBrowserHeaders(candidate)
+            }.bodyAsText()
+            repoJson.decodeFromString<CncRepository>(text)
         }
-        null
+        if (result == null) {
+            ServerState.warn("Failed to fetch repo meta from $url")
+            return null
+        }
+        if (result.first != url) ServerState.info("Fetched repo meta via CDN mirror")
+        return result.second
     }
 
     /**
      * Fetches all [SitePlugin] entries from a single plugin-list URL.
      * Falls back to jsDelivr CDN mirror for GitHub raw URLs on failure.
      */
-    suspend fun fetchPluginsFromUrl(listUrl: String): List<SitePlugin> = withContext(Dispatchers.IO) {
-        val urls = getCandidateUrls(listUrl)
-        for (candidate in urls) {
-            try {
-                val text = httpClient.get(candidate) {
-                    applyGitHubBrowserHeaders(candidate)
-                }.bodyAsText()
-                val result = repoJson.decodeFromString<List<SitePlugin>>(text)
-                if (candidate != listUrl) ServerState.info("Fetched plugin list via CDN mirror")
-                return@withContext result
-            } catch (e: Exception) {
-                if (candidate == urls.last()) {
-                    ServerState.warn("Failed to fetch plugin list from $listUrl: ${e.message}")
-                }
-            }
+    suspend fun fetchPluginsFromUrl(listUrl: String): List<SitePlugin> {
+        val result = fetchFirstWorking(
+            urls = getCandidateUrls(listUrl),
+            label = "Plugin list",
+            staggerMs = 300L,
+        ) { candidate ->
+            val text = httpClient.get(candidate) {
+                applyGitHubBrowserHeaders(candidate)
+            }.bodyAsText()
+            repoJson.decodeFromString<List<SitePlugin>>(text)
         }
-        emptyList()
+        if (result == null) {
+            ServerState.warn("Failed to fetch plugin list from $listUrl")
+            return emptyList()
+        }
+        if (result.first != listUrl) ServerState.info("Fetched plugin list via CDN mirror")
+        return result.second
     }
 
     /**
@@ -181,57 +244,62 @@ object PluginRepository {
      * Skips download if file already exists and hash matches.
      * [fileBase] is the file name without ".cs3" (repo-specific when two repos' names collide).
      */
-    suspend fun downloadPlugin(plugin: SitePlugin, cacheDir: String, fileBase: String = plugin.internalName.sanitize()): File? =
-        withContext(Dispatchers.IO) {
+    suspend fun downloadPlugin(
+        plugin: SitePlugin,
+        cacheDir: String,
+        fileBase: String = plugin.internalName.sanitize(),
+    ): File? = withContext(Dispatchers.IO) {
             val dir = File(cacheDir, "plugins").also { it.mkdirs() }
             val fileName = "$fileBase.cs3"
             val destFile = File(dir, fileName)
 
             // Skip download if cached with matching hash
-            if (destFile.exists() && plugin.fileHash != null) {
-                val existingHash = sha256(destFile)
-                if (existingHash == plugin.fileHash) {
-                    return@withContext destFile
-                }
+            if (destFile.exists() && plugin.fileHash != null && sha256(destFile) == plugin.fileHash) {
+                return@withContext destFile
             }
 
             val safeUrl = plugin.url.replace(" ", "%20")
-            val urls = getCandidateUrls(safeUrl)
-
-            for (candidate in urls) {
-                try {
-                    ServerState.info("Downloading '${plugin.name}' from $candidate")
-                    val bytes = httpClient.get(candidate) {
-                        applyGitHubBrowserHeaders(candidate)
-                    }.readRawBytes()
-
-                    if (plugin.fileHash != null) {
-                        val downloadedHash = sha256Bytes(bytes)
-                        if (downloadedHash != plugin.fileHash) {
-                            ServerState.error("Hash mismatch for '${plugin.name}'! Expected: ${plugin.fileHash}, got: $downloadedHash")
-                            if (candidate != urls.last()) continue
-                            return@withContext null
-                        }
-                    }
-
-                    // Verified bytes → temp file → rename: the plugin file is never half-written
-                    val tmp = File(dir, "$fileName.part")
-                    tmp.writeBytes(bytes)
-                    try {
-                        java.nio.file.Files.move(tmp.toPath(), destFile.toPath(),
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
-                    } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-                        java.nio.file.Files.move(tmp.toPath(), destFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                    }
-                    ServerState.info("Downloaded '${plugin.name}' (${bytes.size / 1024} KB)")
-                    return@withContext destFile
-                } catch (e: Exception) {
-                    if (candidate == urls.last()) {
-                        ServerState.error("Failed to download '${plugin.name}': ${e.message}")
+            ServerState.info("Downloading '${plugin.name}' (probing ${getCandidateUrls(safeUrl).size} link(s))…")
+            val result = fetchFirstWorking(
+                urls = getCandidateUrls(safeUrl),
+                label = "Download '${plugin.name}'",
+                staggerMs = 120L,
+            ) { candidate ->
+                val bytes = httpClient.get(candidate) {
+                    applyGitHubBrowserHeaders(candidate)
+                }.readRawBytes()
+                if (plugin.fileHash != null) {
+                    val hash = sha256Bytes(bytes)
+                    if (hash != plugin.fileHash) {
+                        throw IllegalStateException("hash mismatch (expected ${plugin.fileHash}, got $hash)")
                     }
                 }
+                bytes
             }
-            null
+            if (result == null) {
+                ServerState.error("Failed to download '${plugin.name}' — no working link")
+                return@withContext null
+            }
+            if (result.first != safeUrl) ServerState.info("Downloaded '${plugin.name}' via CDN mirror")
+
+            // Verified bytes → temp file → rename: the plugin file is never half-written
+            val bytes = result.second
+            val tmp = File(dir, "$fileName.part")
+            try {
+                tmp.writeBytes(bytes)
+                try {
+                    java.nio.file.Files.move(tmp.toPath(), destFile.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                    java.nio.file.Files.move(tmp.toPath(), destFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                }
+                ServerState.info("Downloaded '${plugin.name}' (${bytes.size / 1024} KB)")
+                destFile
+            } catch (e: Exception) {
+                tmp.delete()
+                ServerState.error("Failed to write '${plugin.name}': ${e.message}")
+                null
+            }
         }
 
     fun sha256(file: File): String {

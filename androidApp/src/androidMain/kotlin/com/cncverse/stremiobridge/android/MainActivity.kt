@@ -1,27 +1,29 @@
 package com.cncverse.stremiobridge.android
 
-import android.Manifest
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
-import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.widget.Toast
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
-import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import com.cncverse.stremiobridge.server.BridgeRuntime
 import com.cncverse.stremiobridge.repo.RepoManager
 import com.cncverse.stremiobridge.state.*
 import com.cncverse.stremiobridge.ui.MainScreen
+import com.cncverse.stremiobridge.ui.PluginSettingsDialog
 import com.cncverse.stremiobridge.plugin.GlobalPluginManager
 import com.cncverse.stremiobridge.plugin.PluginLoader
 import kotlinx.coroutines.CoroutineScope
@@ -30,7 +32,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
-class MainActivity : com.lagradost.cloudstream3.MainActivity() {
+open class MainActivity : com.lagradost.cloudstream3.MainActivity() {
 
     private var serviceBound = false
     private var bridgeService: StremioForegroundService? = null
@@ -48,12 +50,20 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity() {
         }
     }
 
-    private val notifPermLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) startBridgeService()
-        else Toast.makeText(this, "Notification permission needed for foreground service", Toast.LENGTH_LONG).show()
+    /**
+     * Android TV: the app is a headless bridge. Start the background service and
+     * close immediately so no Compose UI, dialog, or toast is ever shown on the TV.
+     */
+    protected open fun isTvDevice(): Boolean {
+        val uiMode = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
+        return packageManager.hasSystemFeature("android.hardware.type.television") ||
+            uiMode == Configuration.UI_MODE_TYPE_TELEVISION
     }
+
+    override fun getSharedPreferences(name: String?, mode: Int): android.content.SharedPreferences =
+        com.cncverse.stremiobridge.plugin.PluginSettingsPrefs.wrap(
+            super.getSharedPreferences(name, mode), name ?: "default"
+        )
 
     override fun onResume() {
         super.onResume()
@@ -68,6 +78,14 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        if (isTvDevice()) {
+            setTheme(R.style.HeadlessAppTheme)
+            super.onCreate(savedInstanceState)
+            BridgeAutoStart.start(this)
+            finish()
+            return
+        }
+
         super.onCreate(savedInstanceState)
 
         // Edge-to-edge display for true AMOLED experience
@@ -101,7 +119,9 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity() {
             if (GlobalPluginManager.loader == null) {
                 GlobalPluginManager.loader = PluginLoader(applicationContext)
             }
-            BridgeRuntime.ensurePluginsLoaded()
+            // Rebind plugins to this real Activity so their native settings UI works.
+            // The headless boot load used an invisible AppCompatActivity context.
+            BridgeRuntime.forceReloadPlugins()
 
             // Fetch metadata and available plugins immediately so the UI is populated
             RepoManager.refreshAllRepos()
@@ -109,6 +129,9 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity() {
 
         setContent {
             val windowSizeClass = calculateWindowSizeClass(this)
+            // Built-in settings dialog: some plugins' own Android dialogs do not
+            // open (or cannot be navigated) on TV, so always offer these controls.
+            var pluginSettings by remember { mutableStateOf<Pair<String, String>?>(null) }
             MainScreen(
                 statusFlow          = ServerState.status,
                 logsFlow            = ServerState.logs,
@@ -116,7 +139,13 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity() {
                 onStop              = ::onStopPressed,
                 onCopyUrl           = { url -> copyToClipboard("Stremio URL", url) },
                 onCopyLogs          = { logText -> copyToClipboard("Logs", logText) },
-                onOpenSettings      = { id -> GlobalPluginManager.loader?.openPluginSettings(id, this@MainActivity) },
+                onOpenSettings      = { id ->
+                    pluginSettings = id to (
+                        RepoState.installedPlugins.value.find { it.internalName == id }?.displayName
+                            ?: RepoState.availablePlugins.value.find { it.plugin.internalName == id }?.plugin?.name
+                            ?: id
+                        )
+                },
                 // The running server picks up reloaded plugins through StremioServer.loadedApis
                 onInstallPlugin     = { ap -> BridgeRuntime.installPlugin(ap) },
                 onUninstallPlugin   = { internalName -> BridgeRuntime.uninstallPlugin(internalName) },
@@ -125,22 +154,22 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity() {
                 onRefreshRepos      = { RepoManager.refreshAllRepos() },
                 windowWidthClass    = windowSizeClass.widthSizeClass,
             )
+            pluginSettings?.let { (id, name) ->
+                PluginSettingsDialog(
+                    pluginInternalName = id,
+                    pluginDisplayName = name,
+                    onDismiss = { pluginSettings = null },
+                    onOpenNativeSettings = {
+                        com.cncverse.stremiobridge.plugin.PluginUIContext.currentActivity = this@MainActivity
+                        GlobalPluginManager.loader?.openPluginSettings(id, this@MainActivity)
+                    },
+                )
+            }
         }
     }
 
     private fun onStartPressed() {
         if (ServerState.status.value is ServerStatus.Running) return
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val notifGranted = ContextCompat.checkSelfPermission(
-                this, Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-
-            if (!notifGranted) {
-                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                return
-            }
-        }
         startBridgeService()
     }
 

@@ -19,7 +19,16 @@ class StremioApp : Application() {
         com.cncverse.stremiobridge.server.BridgeRuntime.cacheDir = filesDir.absolutePath
         com.cncverse.stremiobridge.server.BridgeRuntime.appScope =
             kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        // The TV path has no Activity, so register the loader here. Without this
+        // the boot-time plugin load logs "loader is not initialized" and the
+        // bridge starts with zero plugins after every reboot.
+        if (com.cncverse.stremiobridge.plugin.GlobalPluginManager.loader == null) {
+            com.cncverse.stremiobridge.plugin.GlobalPluginManager.loader =
+                com.cncverse.stremiobridge.plugin.PluginLoader(this)
+        }
         createNotificationChannel()
+        // Start the bridge as soon as the app process exists — no button tap, no dialogs.
+        BridgeAutoStart.start(this)
     }
 
     private fun createNotificationChannel() {
@@ -27,10 +36,13 @@ class StremioApp : Application() {
             val channel = NotificationChannel(
                 NOTIF_CHANNEL_ID,
                 NOTIF_CHANNEL_NAME,
-                NotificationManager.IMPORTANCE_LOW,
+                NotificationManager.IMPORTANCE_MIN,
             ).apply {
-                description = "Shows while the Stremio addon server is running"
+                description = "Silent background channel for the CNCVerse Bridge server"
                 setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
+                enableLights(false)
             }
             getSystemService(NotificationManager::class.java)
                 .createNotificationChannel(channel)

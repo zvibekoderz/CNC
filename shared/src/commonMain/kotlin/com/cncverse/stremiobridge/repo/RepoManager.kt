@@ -1,5 +1,6 @@
 package com.cncverse.stremiobridge.repo
 
+import com.cncverse.stremiobridge.server.BridgeRuntime
 import com.cncverse.stremiobridge.state.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -16,6 +17,7 @@ object RepoManager {
      * Should be called once at app start (before refreshing).
      */
     fun loadSavedRepos() {
+        LinkHealth.configure(BridgeRuntime.cacheDir)
         val urls = loadRepoUrls()
         val cached = runCatching { loadCachedRepoEntries() }.getOrDefault(emptyList()).associateBy { it.url }
         val entries = urls.map { url ->
@@ -48,6 +50,7 @@ object RepoManager {
      * Returns the fetched [RepoEntry] or null if the URL was invalid.
      */
     suspend fun addRepo(url: String, saveGlobally: Boolean = true): RepoEntry? {
+        LinkHealth.configure(BridgeRuntime.cacheDir)
         val trimmed = PluginRepository.resolveShortCode(url)
         if (RepoState.repos.value.any { it.url == trimmed }) return null
 
@@ -112,6 +115,7 @@ object RepoManager {
      * Should be called on every app launch. Runs concurrently.
      */
     suspend fun refreshAllRepos() {
+        LinkHealth.configure(BridgeRuntime.cacheDir)
         if (!refreshMutex.tryLock()) {
             // Already refreshing, wait for it to finish up to 30 seconds
             withTimeoutOrNull(30_000) { refreshMutex.withLock { } }
@@ -172,9 +176,13 @@ object RepoManager {
     }
 
     private suspend fun fetchPluginsForRepo(repoEntry: RepoEntry, meta: com.cncverse.stremiobridge.model.CncRepository) {
-        val all = meta.pluginLists.flatMap { listUrl ->
-            PluginRepository.fetchPluginsFromUrl(listUrl)
-        }
+        // Plugin lists are independent — fetch them at the same time instead of
+        // waiting for each URL one after another.
+        val all = supervisorScope {
+            meta.pluginLists.map { listUrl ->
+                async(Dispatchers.IO) { PluginRepository.fetchPluginsFromUrl(listUrl) }
+            }.awaitAll()
+        }.flatten()
         val wrapped = all.map { AvailablePlugin(plugin = it, repoEntry = repoEntry) }
         RepoState.mergeAvailablePlugins(wrapped, repoEntry.url)
         persistAvailablePlugins()

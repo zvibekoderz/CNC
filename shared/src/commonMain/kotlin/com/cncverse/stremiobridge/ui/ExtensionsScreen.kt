@@ -506,18 +506,18 @@ private fun PluginCard(
                         Text("Update", color = Amber400, fontSize = 10.sp)
                     }
                 }
-                if (loadedInfo?.hasSettings == true) {
-                    OutlinedButton(
-                        onClick = onOpenSettings,
-                        modifier = Modifier.width(80.dp).height(30.dp),
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, CardBorder),
-                        contentPadding = PaddingValues(horizontal = 4.dp),
-                    ) {
-                        Icon(Icons.Filled.Settings, contentDescription = "Settings", tint = TextPrimary, modifier = Modifier.size(12.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text("Settings", color = TextPrimary, fontSize = 10.sp)
-                    }
+                // Always offer Settings: the built-in dialog works even for
+                // plugins that never declare a native openSettings lambda.
+                OutlinedButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier.width(80.dp).height(30.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, CardBorder),
+                    contentPadding = PaddingValues(horizontal = 4.dp),
+                ) {
+                    Icon(Icons.Filled.Settings, contentDescription = "Settings", tint = TextPrimary, modifier = Modifier.size(12.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text("Settings", color = TextPrimary, fontSize = 10.sp)
                 }
                 // Uninstall button
                 OutlinedButton(

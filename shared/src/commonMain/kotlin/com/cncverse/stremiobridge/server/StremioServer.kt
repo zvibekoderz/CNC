@@ -44,6 +44,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -361,6 +362,9 @@ object StremioServer {
 
     @Volatile private var configLoadedFrom: String? = null
 
+    /** Home-page catalogs of the last run (served while the extensions are loading). */
+    @Volatile private var catalogDiskCache: CatalogDiskCache? = null
+
     /**
      * The manifest of the last successful run.
      *
@@ -437,6 +441,7 @@ object StremioServer {
             ServerState.disableCatalogsGlobally = catalogsOffMarker?.exists() == true
             com.cncverse.stremiobridge.format.StreamFormatter.init(cacheDir)
             com.cncverse.stremiobridge.cache.StreamCacheManager.init(cacheDir)
+            catalogDiskCache = CatalogDiskCache(File(cacheDir, "catalog_cache"), serverJson)
             configLoadedFrom = cacheDir
         }
     }
@@ -776,6 +781,33 @@ object StremioServer {
     // ── Route handlers ───────────────────────────────────────────────────────
 
     /** Serves a catalog request (empty when catalogs are turned off). */
+    /**
+     * Waits (bounded) until the extensions are loaded.
+     *
+     * The HTTP server is started before the extensions are loaded and the manifest is
+     * served from the snapshot of the last run, so the add-on looks complete from the
+     * first second. A catalog/meta/stream request that arrives in that window used to
+     * be answered with an empty list — the player showed an empty page and the bridge
+     * looked broken although it was still starting. Now the request waits for the
+     * extensions and is answered with real data as soon as they are ready.
+     *
+     * @return true when the extensions are loaded.
+     */
+    private suspend fun awaitExtensionsReady(): Boolean {
+        val manager = com.cncverse.stremiobridge.plugin.GlobalPluginManager
+        if (manager.isPluginsLoaded.value) return true
+        val ready = withTimeoutOrNull(EXTENSIONS_READY_TIMEOUT_MS) {
+            manager.isPluginsLoaded.first { it }
+        }
+        if (ready == null) {
+            ServerState.warn("Extensions still not loaded after ${EXTENSIONS_READY_TIMEOUT_MS}ms")
+        }
+        return ready != null
+    }
+
+    /** How long a request waits for the extensions before it is answered empty. */
+    private const val EXTENSIONS_READY_TIMEOUT_MS = 45_000L
+
     private suspend fun ApplicationCall.respondCatalog() {
         if (ServerState.disableCatalogsGlobally) {
             respond(StremioCatalogResponse(emptyList()))
@@ -801,8 +833,7 @@ object StremioServer {
             val search = request.queryParameters["search"]
             val skip = request.queryParameters["skip"]?.toIntOrNull() ?: 0
 
-            val metas = withContext(pluginDispatcher) { buildCatalog(type, id, search, skip, null) }
-            respondCatalogJson(metas, cacheable = search.isNullOrBlank())
+            respondCatalogFor(type, id, search, skip, null)
         } else if (pathSegments.size == 3) {
             val id = pathSegments[1]
             val extraWithExt = pathSegments[2]
@@ -818,11 +849,45 @@ object StremioServer {
             val skip = (parsedExtra["skip"] ?: request.queryParameters["skip"])?.toIntOrNull() ?: 0
             val genre = parsedExtra["genre"]
 
-            val metas = withContext(pluginDispatcher) { buildCatalog(type, id, search, skip, genre) }
-            respondCatalogJson(metas, cacheable = search.isNullOrBlank())
+            respondCatalogFor(type, id, search, skip, genre)
         } else {
             respond(HttpStatusCode.BadRequest)
         }
+    }
+
+    /**
+     * Answers one catalog request.
+     *
+     * The extensions may still be loading (the HTTP server starts first): a home page
+     * is then served from the catalog cache of the last run, and anything else waits
+     * for the extensions instead of answering with an empty list.
+     */
+    private suspend fun ApplicationCall.respondCatalogFor(
+        type: String,
+        id: String,
+        search: String?,
+        skip: Int,
+        genre: String?,
+    ) {
+        if (!com.cncverse.stremiobridge.plugin.GlobalPluginManager.isPluginsLoaded.value) {
+            if (search.isNullOrBlank() && skip == 0) {
+                val cached = withContext(Dispatchers.IO) {
+                    catalogDiskCache?.read("$type:$id:$genre")
+                }
+                if (!cached.isNullOrEmpty()) {
+                    ServerState.info("Serving '$id' from the cached catalog of the last run")
+                    respondCatalogJson(cached, cacheable = true)
+                    return
+                }
+            }
+            if (!awaitExtensionsReady()) {
+                respond(StremioCatalogResponse(emptyList()))
+                return
+            }
+        }
+
+        val metas = withContext(pluginDispatcher) { buildCatalog(type, id, search, skip, genre) }
+        respondCatalogJson(metas, cacheable = search.isNullOrBlank())
     }
 
     /**
@@ -879,6 +944,13 @@ object StremioServer {
         val type = parameters["type"] ?: return respond(HttpStatusCode.BadRequest)
         val id   = parameters["id"]   ?: return respond(HttpStatusCode.BadRequest)
 
+        // The extensions may still be loading (the server starts first): wait for them
+        // instead of answering "not found" for an item that is not loaded yet.
+        if (!awaitExtensionsReady()) {
+            respond(HttpStatusCode.NotFound)
+            return
+        }
+
         val meta = withContext(pluginDispatcher) { buildMeta(type, id) }
         if (meta != null) {
             respond(StremioMetaResponse(meta))
@@ -890,6 +962,13 @@ object StremioServer {
     private suspend fun ApplicationCall.respondStreams() {
         val type = parameters["type"] ?: return respond(HttpStatusCode.BadRequest)
         val id   = parameters["id"]   ?: return respond(HttpStatusCode.BadRequest)
+
+        // The extensions may still be loading (the server starts first): wait for them
+        // instead of answering with no streams.
+        if (!awaitExtensionsReady()) {
+            respond(StremioStreamResponse(emptyList()))
+            return
+        }
 
         // The title's running time (for each file's "~X Mbps"), looked up while the streams load
         val runtime = if (type == "movie" || type == "series") streamSearchScope.async { titleRuntimeSec(type, id) } else null
@@ -1017,6 +1096,12 @@ object StremioServer {
         val id   = parameters["id"]   ?: return respond(HttpStatusCode.BadRequest)
 
         if (streamPrefs.hideSubtitles) {
+            respond(StremioSubtitleResponse(emptyList()))
+            return
+        }
+        // The extensions may still be loading (the server starts first): wait for them
+        // instead of answering with no subtitles.
+        if (!awaitExtensionsReady()) {
             respond(StremioSubtitleResponse(emptyList()))
             return
         }
@@ -1303,6 +1388,12 @@ object StremioServer {
                                 if (!metas.isNullOrEmpty()) {
                                     newHomePageCache["${cat.type}:${cat.id}:null"] = metas
                                     ServerState.info("🔥 Pre-warmed: ${cat.name}")
+                                    // Keep it for the next start right away: the sweep can
+                                    // take many minutes and the process may be killed
+                                    // before it ends (the TV runs out of memory).
+                                    catalogDiskCache?.let { cache ->
+                                        cache.write("${cat.type}:${cat.id}:null", metas)
+                                    }
                                 }
                             }.onFailure { e ->
                                 ServerState.warn("🔥 Pre-warm failed for ${cat.name}: ${e.message?.take(80)}")
@@ -1321,6 +1412,16 @@ object StremioServer {
             providerCatalogCache.putAll(newProviderCatalogs)
             providerCatalogCache.keys.retainAll(apis.map { it.internalName }.toSet())
             homePageCatalogCache.putAll(newHomePageCache)
+
+            // Keep the fresh home pages for the next start, so a player that opens a
+            // catalog while the extensions are loading gets real content right away.
+            val diskCache = catalogDiskCache
+            if (diskCache != null && newHomePageCache.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    newHomePageCache.forEach { (key, metas) -> diskCache.write(key, metas) }
+                }
+                ServerState.info("💾 Cached ${newHomePageCache.size} home page(s) for the next start")
+            }
 
             ServerState.info("✅ Fresh home page & manifest refresh complete (${newProviderCatalogs.size} providers, ${newHomePageCache.size} home pages)")
         }
@@ -1742,6 +1843,11 @@ object StremioServer {
         if (isHomePage && metas.isNotEmpty()) {
             homePageCatalogCache[cacheKey] = metas
             homePageCachedAt[cacheKey] = System.currentTimeMillis()
+            // Keep it for the next start: a player that opens this catalog while the
+            // extensions are still loading gets this page instead of an empty list.
+            catalogDiskCache?.let { cache ->
+                streamSearchScope.launch { cache.write(cacheKey, metas) }
+            }
         }
         return metas
     }
